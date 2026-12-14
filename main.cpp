@@ -7,8 +7,8 @@
 #endif
 
 // Users banished to the shadow realm have incoming and outgoing P2P connection attempts blocked.
-#define ENABLE_SHADOW_REALM false
-#define MIN_VERSION_TO_BANISH (2026'05'13'13'07 + 1)
+#define ENABLE_SHADOW_REALM DEPLOYMENT
+#define MIN_VERSION_TO_BANISH (2026'10'28'09'54 + 1)
 
 #define MAX_PROXY_CONNECTIONS 100
 #define PROXYING_FOR_LEGACY true
@@ -37,6 +37,7 @@
 #define JITTER false
 
 #include <iostream>
+#include <optional>
 #include <unordered_map>
 
 #include <crc32.hpp>
@@ -111,88 +112,112 @@ static void udp_send(Socket& s, const SocketAddr& addr, const std::string& data,
 	s.udpServerSend(addr, data);
 }
 
-static bool is_u10_or_below(const std::string_view& salt)
+static constexpr uint32_t ver(uint32_t major, uint32_t minor = 0, uint32_t patch = 0)
 {
-	return salt == "6f7fd17e0eb641ab7"
-		|| salt == "6f7fd17e0eb641ab6"
-		|| salt == "3bd61b742870d0bb3"
-		;
+	return (major << 16) | (minor << 8) | patch;
 }
 
-static bool is_u11_or_below(const std::string_view& salt)
+enum ChecksumAlgo : uint8_t
 {
-	return salt == "6f7fd17e0eb641abC"
-		|| is_u10_or_below(salt)
-		;
+	CHECKSUM_MD5, // < U12
+	CHECKSUM_CRC32, // < U33 && >= U12
+	CHECKSUM_CRC32C, // >= U33
+};
+
+struct SaltEntry
+{
+	uint32_t version;
+	std::string salt;
+
+	ChecksumAlgo getChecksumAlgo() const noexcept
+	{
+		if (version >= ver(33))
+		{
+			return CHECKSUM_CRC32C;
+		}
+		if (version >= ver(12))
+		{
+			return CHECKSUM_CRC32;
+		}
+		return CHECKSUM_MD5;
+	}
+};
+
+static std::vector<SaltEntry> salts;
+
+static constexpr unsigned char embedded_salts_json[] = {
+#embed "vv/salts.json"
+};
+
+static bool load_salts(const std::string& data, const char* source)
+{
+	UniquePtr<JsonNode> root = json::decode(data);
+	if (!root || !root->isObj())
+	{
+		std::cout << "Failed to load or parse " << source << std::endl;
+		return false;
+	}
+	for (const auto& [k, v] : root->reinterpretAsObj())
+	{
+		if (!k->isStr() || !v->isStr())
+		{
+			std::cout << source << ": keys and values must be strings" << std::endl;
+			return false;
+		}
+		// "major.minor.patch"
+		uint32_t version = 0;
+		const auto parts = string::explode(k->reinterpretAsStr().value, '.');
+		for (size_t i = 0; i != 3; ++i)
+		{
+			uint32_t part = 0;
+			if (i < parts.size())
+			{
+				if (parts[i].empty() || parts[i].size() > 3 || !string::isNumeric(parts[i]) || (part = std::stoul(parts[i])) > 0xFF)
+				{
+					std::cout << source << ": invalid version '" << k->reinterpretAsStr().value << "'" << std::endl;
+					return false;
+				}
+			}
+			version = (version << 8) | part;
+		}
+		if (!salts.empty() && salts.back().version <= version)
+		{
+			std::cout << source << ": versions must be sorted newest first" << std::endl;
+			return false;
+		}
+		salts.emplace_back(SaltEntry{ version, v->reinterpretAsStr().value });
+	}
+	if (salts.empty())
+	{
+		std::cout << source << ": no salts" << std::endl;
+		return false;
+	}
+	return true;
 }
 
-static bool is_u12_or_below(const std::string_view& salt)
+static uint32_t get_salt_version(const std::string_view& salt)
 {
-	return salt == "6f7fd17e0eb641abD"
-		|| is_u11_or_below(salt)
-		;
+	for (const auto& e : salts)
+	{
+		if (e.salt == salt)
+		{
+			return e.version;
+		}
+	}
+	return UINT32_MAX;
 }
 
-static bool is_u15_or_below(const std::string_view& salt)
-{
-	return salt == "6f7fd17e0eb641abH"
-		|| salt == "6f7fd17e0eb641abF"
-		|| salt == "6f7fd17e0eb641abE"
-		|| is_u12_or_below(salt)
-		;
-}
-
-static bool is_u15_14_or_below(const std::string_view& salt)
-{
-	return salt == "6f7fd17e0eb641abN"
-		|| is_u15_or_below(salt)
-		;
-}
-
-static bool is_u16_or_below(const std::string_view& salt)
-{
-	return salt == "6f7fd17e0eb641abP"
-		|| is_u15_14_or_below(salt)
-		;
-}
-
-static bool is_u26_or_below(const std::string_view& salt)
-{
-	return salt == "b471e49539930dc9b5a131e6247c7387B"
-		|| salt == "b471e49539930dc9b5a131e6247c7387A"
-		|| salt == "6f7fd17e0eb641abQ"
-		|| is_u16_or_below(salt)
-		;
-}
-
-static bool is_u27_or_below(const std::string_view& salt)
-{
-	return salt == "b471e49539930dc9b5a131e6247c7387D"
-		|| is_u26_or_below(salt)
-		;
-}
-
-static bool is_u32_or_below(const std::string_view& salt)
-{
-	return salt == "b471e49539930dc9b5a131e6247c7387E"
-		|| is_u27_or_below(salt)
-		;
-}
-
-static bool is_u35_or_below(const std::string_view& salt)
-{
-	return salt == "b471e49539930dc9b5a131e6247c7387F"
-		|| is_u32_or_below(salt)
-		;
-}
-
-static bool is_u42_or_below(const std::string_view& salt)
-{
-	return salt == "b471e49539930dc9b5a131e6247c7387H"
-		|| salt == "b471e49539930dc9b5a131e6247c7387G"
-		|| is_u35_or_below(salt)
-		;
-}
+static bool is_u10_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(11); }
+static bool is_u11_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(12); }
+static bool is_u12_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(13); }
+static bool is_u15_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(15, 14); }
+static bool is_u15_14_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(16); }
+static bool is_u16_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(16, 5); }
+static bool is_u26_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(27); }
+static bool is_u27_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(28); }
+static bool is_u32_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(33); }
+static bool is_u35_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(35, 5); }
+static bool is_u42_or_below(const std::string_view& salt) { return get_salt_version(salt) < ver(43); }
 
 static std::string strip_platform_suffix(std::string name)
 {
@@ -225,6 +250,16 @@ static std::string enrich_invite_json(const std::string& session_info, const std
 	return obj.encode();
 }
 
+template <typename Crc>
+static bool crc_salt_matches(std::optional<uint32_t>& initial, const uint8_t* body, size_t body_size, const std::string_view& salt, uint32_t chksum)
+{
+	if (!initial)
+	{
+		initial = Crc::hash(body, body_size, 0);
+	}
+	return Crc::hash((const uint8_t*)salt.data(), salt.size(), *initial) == chksum;
+}
+
 static uint64_t md5_checksum(const char* data, size_t size, const std::string_view& salt)
 {
 	md5::State st;
@@ -237,6 +272,17 @@ static uint64_t md5_checksum(const char* data, size_t size, const std::string_vi
 	st.finalise();
 	st.getDigest(u.digest);
 	return u.chksum64;
+}
+
+static bool md5_salt_matches(std::optional<uint64_t>& received, MemoryRefReader& sr, const std::string& data, const std::string_view& salt, uint32_t chksum)
+{
+	if (!received)
+	{
+		uint32_t chksum_hi = 0;
+		sr.u32_le(chksum_hi);
+		received = (static_cast<uint64_t>(chksum_hi) << 32) | Endianness::invert(chksum);
+	}
+	return md5_checksum(data.data() + sr.getPosition(), data.size() - sr.getPosition(), salt) == *received;
 }
 
 static std::string compressPacket(std::string&& data)
@@ -1085,6 +1131,18 @@ static network_u16_t setup_proxying(const MongoId& left_id, bool left_is_server,
 
 int main(int argc, const char** argv)
 {
+	std::string salts_data = string::fromFile("vv/salts.json");
+	const char* salts_source = "vv/salts.json";
+	if (salts_data.empty())
+	{
+		salts_data.assign(reinterpret_cast<const char*>(embedded_salts_json), sizeof(embedded_salts_json));
+		salts_source = "embedded vv/salts.json";
+	}
+	if (!load_salts(salts_data, salts_source))
+	{
+		return 1;
+	}
+
 #if USE_DTLSBRIDGE
 	init();
 #endif
@@ -1150,89 +1208,39 @@ int main(int argc, const char** argv)
 		sr.u32_be(chksum);
 		//std::cout << "Recvd chksum: " << chksum << std::endl;
 
-		uint32_t initial = crc32c::hash((const uint8_t*)data.data() + sr.getPosition(), data.size() - sr.getPosition(), 0);
-		std::string_view salt = "b471e49539930dc9b5a131e6247c7387I"; // >= U43
-		if (crc32c::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
+		std::string_view salt;
 		{
-			salt = "b471e49539930dc9b5a131e6247c7387H"; // >= U41
-			if (crc32c::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
+			const uint8_t* const body = (const uint8_t*)data.data() + sr.getPosition();
+			const size_t body_size = data.size() - sr.getPosition();
+			std::optional<uint32_t> initial_crc32c, initial_crc32;
+			std::optional<uint64_t> chksum64;
+			for (const auto& e : salts)
 			{
-				salt = "b471e49539930dc9b5a131e6247c7387G"; // < U41 && >= U35.5
-				if (crc32c::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
+				bool match = false;
+				switch (e.getChecksumAlgo())
 				{
-					salt = "b471e49539930dc9b5a131e6247c7387F"; // < U35.5 && >= U33
-					if (crc32c::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-					{
-						initial = crc32::hash((const uint8_t*)data.data() + sr.getPosition(), data.size() - sr.getPosition(), 0);
-						salt = "b471e49539930dc9b5a131e6247c7387E"; // < U33 && >= U28
-						if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-						{
-							salt = "b471e49539930dc9b5a131e6247c7387D"; // < U28 && >= U27
-							if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-							{
-								salt = "b471e49539930dc9b5a131e6247c7387B"; // < U27 && >= U23
-								if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-								{
-									salt = "b471e49539930dc9b5a131e6247c7387A"; // < U23 && >= U18.18
-									if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-									{
-										salt = "6f7fd17e0eb641abQ"; // < U18.18 && >= U16.5
-										if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-										{
-											salt = "6f7fd17e0eb641abP"; // < U16.5 && >= U16
-											if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-											{
-												salt = "6f7fd17e0eb641abN"; // < U16 && >= U15.14
-												if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-												{
-													salt = "6f7fd17e0eb641abH"; // < U15.14 && >= U15
-													if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-													{
-														salt = "6f7fd17e0eb641abF"; // < U15 && >= U13.4
-														if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-														{
-															salt = "6f7fd17e0eb641abE"; // < U13.4 && >= U13
-															if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-															{
-																salt = "6f7fd17e0eb641abD"; // < U13 && >= U12
-																if (crc32::hash((const uint8_t*)salt.data(), salt.size(), initial) != chksum)
-																{
-																	chksum = Endianness::invert(chksum);
-																	uint32_t chksum_hi;
-																	sr.u32_le(chksum_hi);
-																	uint64_t chksum64 = (static_cast<uint64_t>(chksum_hi) << 32) | chksum;
-																	//std::cout << "chksum64 = " << std::hex << chksum64 << std::dec << std::endl;
-																	salt = "6f7fd17e0eb641abC"; // < U12 && >= U11
-																	if (md5_checksum(data.data() + sr.getPosition(), data.size() - sr.getPosition(), salt) != chksum64)
-																	{
-																		salt = "6f7fd17e0eb641ab7"; // < U11 && >= U10.8
-																		if (md5_checksum(data.data() + sr.getPosition(), data.size() - sr.getPosition(), salt) != chksum64)
-																		{
-																			salt = "6f7fd17e0eb641ab6"; // < U10.8 && >= U8.3
-																			if (md5_checksum(data.data() + sr.getPosition(), data.size() - sr.getPosition(), salt) != chksum64)
-																			{
-																				salt = "3bd61b742870d0bb3"; // < U8.3
-																				if (md5_checksum(data.data() + sr.getPosition(), data.size() - sr.getPosition(), salt) != chksum64)
-																				{
-																					std::cout << addr.toString() << " - Checksum mismatch: " << string::bin2hex(data) << std::endl;
-																					return;
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
+				case CHECKSUM_CRC32C:
+					match = crc_salt_matches<crc32c>(initial_crc32c, body, body_size, e.salt, chksum);
+					break;
+
+				case CHECKSUM_CRC32:
+					match = crc_salt_matches<crc32>(initial_crc32, body, body_size, e.salt, chksum);
+					break;
+
+				case CHECKSUM_MD5:
+					match = md5_salt_matches(chksum64, sr, data, e.salt, chksum);
+					break;
 				}
+				if (match)
+				{
+					salt = e.salt;
+					break;
+				}
+			}
+			if (salt.empty())
+			{
+				std::cout << addr.toString() << " - Checksum mismatch: " << string::bin2hex(data) << std::endl;
+				return;
 			}
 		}
 		//std::cout << addr.toString() << " - salt = " << salt << std::endl;
